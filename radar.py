@@ -45,7 +45,23 @@ TOP_CLIMA = 10
 SEM_GRANIZO = "Nenhum granizo relatado neste período"
 RODAPE = ("Relatos preliminares. Áreas com pouca população podem ter menos "
           "relatos do que granizo real.")
-ABAS = [("24h", "Últimas 24 horas"), ("7d", "Últimos 7 dias"), ("ano", "Ano")]
+ABAS = [("24h", "Últimas 24 horas"), ("7d", "Últimos 7 dias"),
+        ("30d", "Últimos 30 dias"), ("ano", "Ano")]
+
+# Previsoes dos proximos dias (SPC). Campos confirmados na fonte: LABEL,
+# LABEL2, VALID_ISO, EXPIRE_ISO, stroke, fill. Dia 2 = so granizo;
+# dia 3 em diante = qualquer tempo severo (granizo, vento ou tornado).
+URL_SPC_FUTURO = [
+    ("d2", "https://www.spc.noaa.gov/products/outlook/day2otlk_hail.nolyr.geojson", "granizo"),
+    ("d3", "https://www.spc.noaa.gov/products/outlook/day3otlk_prob.nolyr.geojson", "severo"),
+] + [("d%d" % n, "https://www.spc.noaa.gov/products/exper/day4-8/day%dprob.nolyr.geojson" % n,
+      "severo") for n in range(4, 9)]
+DIAS_SEMANA = ["seg", "ter", "qua", "qui", "sex", "sáb", "dom"]
+ROTULOS_SPC = {
+    "predictability too low": "Previsibilidade baixa demais para apontar áreas",
+    "potential too low": "Potencial baixo demais: nenhuma área de risco",
+}
+ANOS_HISTORICO = 5
 
 ESTADOS = {
     "AL": "Alabama", "AK": "Alaska", "AZ": "Arizona", "AR": "Arkansas",
@@ -131,6 +147,7 @@ def periodos(agora):
     return {
         "24h": agora - timedelta(hours=24),
         "7d": agora - timedelta(days=7),
+        "30d": agora - timedelta(days=30),
         "ano": inicio_do_ano_utc(agora),
     }
 
@@ -333,6 +350,106 @@ def obter_spc(estado, agora, baixar=baixar_spc):
                 % fmt_data(de_iso(guardado["ok_em"]), True))
         return None, ("A fonte da previsão de granizo está fora do ar e ainda "
                       "não há previsão guardada.")
+
+
+def obter_previsoes_futuras(estado, agora, baixar=http_get):
+    """Previsoes de amanha ate o dia 8. Devolve (lista, aviso ou None).
+    Cada item: chave, tipo, geojson (ou None), dia 'AAAA-MM-DD', obs."""
+    guardado = estado.setdefault("prev", {})
+    saida, falhas = [], 0
+    limite = agora.strftime("%Y-%m-%dT%H:%M")
+    for chave, url, tipo in URL_SPC_FUTURO:
+        item = {"chave": chave, "tipo": tipo, "geojson": None, "dia": None, "obs": None}
+        try:
+            gj = json.loads(baixar(url))
+            if gj.get("type") != "FeatureCollection" or not isinstance(gj.get("features"), list):
+                raise ValueError("formato inesperado")
+            guardado[chave] = {"ok_em": iso(agora), "geojson": gj}
+        except Exception as ex:
+            falhas += 1
+            print("AVISO: previsao %s indisponivel: %s" % (chave, ex))
+            gj = (guardado.get(chave) or {}).get("geojson")
+        if gj is None:
+            item["obs"] = "Previsão indisponível agora."
+        else:
+            props = [(f.get("properties") or {}) for f in gj["features"]]
+            vence = max([p.get("EXPIRE_ISO") or "" for p in props] or [""])
+            inicio = min([p["VALID_ISO"] for p in props if p.get("VALID_ISO")] or [""])
+            if vence and vence[:16] < limite:
+                item["obs"] = "A fonte ainda não publicou previsão atual para este dia."
+                guardado.pop(chave, None)
+            else:
+                item["geojson"] = gj
+                item["dia"] = inicio[:10] or None
+                for p in props:
+                    texto = ROTULOS_SPC.get(str(p.get("LABEL") or "").strip().lower())
+                    if texto:
+                        item["obs"] = texto
+        saida.append(item)
+    aviso = None
+    if falhas:
+        aviso = ("A fonte das previsões dos próximos dias falhou em %d de %d dias. "
+                 "Onde havia, aparece a última previsão boa." % (falhas, len(URL_SPC_FUTURO)))
+    return saida, aviso
+
+
+def nome_do_dia(item):
+    n = int(item["chave"][1:])
+    if not item.get("dia"):
+        return "Amanhã" if n == 2 else "Daqui a %d dias" % (n - 1)
+    d = datetime.strptime(item["dia"], "%Y-%m-%d")
+    texto = "%s %s" % (DIAS_SEMANA[d.weekday()], d.strftime("%d/%m"))
+    return "Amanhã · " + texto if n == 2 else texto
+
+
+def _anos_atras(dt, n):
+    try:
+        return dt.replace(year=dt.year - n)
+    except ValueError:  # 29 de fevereiro
+        return dt.replace(year=dt.year - n, day=28)
+
+
+def obter_historico(estado, agora, baixar=baixar_lsr, anos=ANOS_HISTORICO):
+    """Onde caiu granizo de 1\"+ nos proximos 30 dias do calendario, nos ultimos
+    anos. Nao e previsao: e o que costuma acontecer nesta epoca.
+    Refaz a conta uma vez por semana. Devolve (historico ou None, aviso ou None)."""
+    guardado = estado.get("hist")
+    if guardado and de_iso(guardado["ok_em"]) > agora - timedelta(days=6):
+        return guardado, None
+    try:
+        por_uf, por_condado = {}, {}
+        for n in range(1, anos + 1):
+            ini = _anos_atras(agora, n)
+            rs = remover_duplicados(filtrar_tamanho(parse_lsr_csv(
+                baixar(ini, ini + timedelta(days=30)))))
+            for r in rs:
+                for tabela, chave in ((por_uf, r["uf"]), (por_condado, (r["condado"], r["uf"]))):
+                    d = tabela.setdefault(chave, {"relatos": 0, "anos": set(), "maior": 0})
+                    d["relatos"] += 1
+                    d["anos"].add(ini.year)
+                    d["maior"] = max(d["maior"], r["mag"])
+            time.sleep(0.5)
+        ordem = lambda kv: (-kv[1]["relatos"], -len(kv[1]["anos"]), -kv[1]["maior"], str(kv[0]))
+        hist = {
+            "ok_em": iso(agora), "anos": anos,
+            "de": hora_texas(agora).strftime("%d/%m"),
+            "ate": hora_texas(agora + timedelta(days=30)).strftime("%d/%m"),
+            "estados": [{"uf": uf, "nome": ESTADOS.get(uf, uf), "relatos": d["relatos"],
+                         "anos": len(d["anos"]), "maior": d["maior"]}
+                        for uf, d in sorted(por_uf.items(), key=ordem)],
+            "condados": [{"condado": c, "uf": uf, "relatos": d["relatos"],
+                          "anos": len(d["anos"]), "maior": d["maior"]}
+                         for (c, uf), d in sorted(por_condado.items(), key=ordem)[:15]],
+        }
+        estado["hist"] = hist
+        return hist, None
+    except Exception as ex:
+        print("AVISO: historico indisponivel:", ex)
+        if guardado:
+            return guardado, ("A fonte do histórico do próximo mês falhou. Mostrando a "
+                              "última conta boa, de %s (horário do Texas)."
+                              % fmt_data(de_iso(guardado["ok_em"]), True))
+        return None, "A fonte do histórico do próximo mês está fora do ar."
 
 
 # ---------------------------------------------------------------- previsao SPC
@@ -664,6 +781,65 @@ def html_clima(locais, spc):
     return "".join(cartoes)
 
 
+def html_previsoes(previsoes):
+    if not previsoes:
+        return '<p class="vazio">Previsão dos próximos dias indisponível agora</p>'
+    cartoes = []
+    for item in previsoes:
+        gj = item["geojson"]
+        tipo = ("Chance de granizo" if item["tipo"] == "granizo"
+                else "Chance de tempo severo (granizo, vento ou tornado)")
+        pmax = prob_maxima(gj) or 0
+        classe = " alerta" if pmax >= 15 else (" atencao" if pmax else "")
+        linhas = []
+        if gj is not None:
+            for nivel, nomes in areas_de_chance(gj):
+                extra = " e mais %d" % (len(nomes) - 8) if len(nomes) > 8 else ""
+                linhas.append("<p><b>%d%%:</b> %s%s</p>" % (nivel, e(", ".join(nomes[:8])), extra))
+        if not linhas:
+            padrao = "Nenhuma área de risco marcada para este dia" if gj is not None else ""
+            linhas.append('<p class="cond">%s</p>' % e(item["obs"] or padrao))
+        cartoes.append('<article class="cartao%s"><h3>%s</h3><p class="sub">%s</p>%s</article>'
+                       % (classe, e(nome_do_dia(item)), e(tipo), "".join(linhas)))
+    return '<div class="cartoes">%s</div>' % "".join(cartoes)
+
+
+def html_historico(hist):
+    nota = ('<p class="nota">Não existe previsão confiável de granizo para 30 dias. '
+            'O que dá para saber é onde costuma cair nesta época do ano.</p>')
+    if not hist:
+        return nota + '<p class="vazio">Histórico indisponível agora</p>'
+    intro = ('<p class="nota">Granizo de 1" ou mais relatado entre <b>%s e %s</b> nos '
+             'últimos %d anos. Calculado em %s.</p>'
+             % (e(hist["de"]), e(hist["ate"]), hist["anos"],
+                e(fmt_data(de_iso(hist["ok_em"]), True))))
+    if not hist["estados"]:
+        return nota + intro + ('<p class="vazio">Nenhum granizo relatado nesta época nos '
+                               'últimos %d anos</p>' % hist["anos"])
+
+    def tabela(titulo, colunas, linhas):
+        return ('<h3 class="sub-titulo">%s</h3><div class="rolagem"><table><thead><tr>%s</tr>'
+                '</thead><tbody>%s</tbody></table></div>'
+                % (titulo, "".join("<th>%s</th>" % c for c in colunas), "".join(linhas)))
+
+    def fim(l):
+        return ("<td class=n><b>%d</b></td><td class=n>%d de %d</td>"
+                "<td class=n><span class=bola style=\"background:%s\"></span>%s</td></tr>"
+                % (l["relatos"], l["anos"], hist["anos"], cor_tamanho(l["maior"]),
+                   e(fmt_pol(l["maior"]))))
+
+    estados = ["<tr><td class=n>%d</td><td><b>%s</b> (%s)</td>%s"
+               % (i, e(l["nome"]), e(l["uf"]), fim(l))
+               for i, l in enumerate(hist["estados"][:15], 1)]
+    condados = ["<tr><td class=n>%d</td><td><b>%s</b></td><td>%s</td>%s"
+                % (i, e(l["condado"]), e(l["uf"]), fim(l))
+                for i, l in enumerate(hist["condados"], 1)]
+    return (nota + intro
+            + tabela("Estados", ["#", "Estado", "Relatos", "Anos com granizo", "Maior pedra"], estados)
+            + tabela("Condados", ["#", "Condado", "Estado", "Relatos", "Anos com granizo",
+                                  "Maior pedra"], condados))
+
+
 MODELO = r"""<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
@@ -698,7 +874,12 @@ h2{font-size:1.25rem;margin:26px 0 10px;border-bottom:3px solid #0b1f3a;padding-
 .opcoes label{display:inline-flex;align-items:center;gap:8px;min-height:44px}
 .opcoes input[type=checkbox]{width:24px;height:24px;accent-color:#0b1f3a}
 .opcoes select{font:inherit;font-weight:700;padding:8px 10px;border:2px solid #0b1f3a;border-radius:10px;background:#fff;color:#0b1f3a}
-#nota-tamanho{margin:0 0 8px;font-size:.92rem;font-weight:600}
+#nota-tamanho,.nota,.conta{margin:0 0 8px;font-size:.95rem;font-weight:600}
+.conta{margin-top:8px}
+.sub-titulo{font-size:1.05rem;margin:14px 0 6px}
+.botao{font:inherit;font-weight:700;width:100%;padding:12px;margin-top:6px;border:2px solid #0b1f3a;background:#0b1f3a;color:#fff;border-radius:10px;cursor:pointer}
+#lista-relatos tbody tr{cursor:pointer}
+.abas button{font-size:.95rem}
 .rotulo{width:0!important;height:0!important}
 .rotulo span{position:absolute;transform:translate(-50%,-50%);border:2px solid #000;border-radius:11px;padding:0 5px;font:800 13px/18px system-ui,Arial,sans-serif;white-space:nowrap;color:#000}
 .rotulo.escuro span{color:#fff}
@@ -747,8 +928,10 @@ __AVISOS__
 
 <div class="opcoes">
 <label><input type="checkbox" id="ver-tamanho"> Mostrar tamanho das pedras no mapa</label>
-<label>Tamanho mínimo no mapa
+<label>Tamanho mínimo
 <select id="minimo"><option value="1">1"</option><option value="1.5">1,5"</option><option value="2">2"</option><option value="3">3"</option></select></label>
+<label>Previsão no mapa
+<select id="prev-mapa"><option value="d1">Hoje</option></select></label>
 </div>
 <p id="nota-tamanho" hidden></p>
 <div id="mapa"></div>
@@ -757,11 +940,23 @@ __AVISOS__
 <span><i class="bola" style="background:#ff7a00"></i>1,5" a 1,99"</span>
 <span><i class="bola" style="background:#d40000"></i>2" a 2,99"</span>
 <span><i class="bola" style="background:#7a00c8"></i>3" ou mais</span>
-__LEGENDA_SPC__
+<span id="legenda-prev">__LEGENDA_SPC__</span>
 </div>
 
 <h2>Ranking por condado</h2>
 __PAINEIS__
+
+<h2>Onde caiu granizo</h2>
+<div class="opcoes"><label>Ordenar por
+<select id="ordem"><option value="recente">Mais recentes</option><option value="maior">Maiores pedras</option></select></label></div>
+<div id="lista-relatos"><p class="vazio">Carregando a lista de lugares…</p></div>
+<button id="mais-relatos" class="botao" hidden>Mostrar mais lugares</button>
+
+<h2>Previsão para os próximos dias</h2>
+__PREVISOES__
+
+<h2>Próximo mês: o que costuma acontecer</h2>
+__HISTORICO__
 
 <h2>Ranking por estado no ano</h2>
 __ESTADOS__
@@ -820,22 +1015,63 @@ __ESTADOS__
     chkTam.checked = localStorage.getItem('radarTamanho')==='1';
     if(localStorage.getItem('radarMinimo')) selMin.value = localStorage.getItem('radarMinimo');
   }catch(err){}
-  function guardar(){try{localStorage.setItem('radarTamanho',chkTam.checked?'1':'0');localStorage.setItem('radarMinimo',selMin.value);}catch(err){} desenhar();}
+  function guardar(){try{localStorage.setItem('radarTamanho',chkTam.checked?'1':'0');localStorage.setItem('radarMinimo',selMin.value);}catch(err){} desenhar(); qtd=50; listar();}
+  // ---- lista de lugares onde caiu granizo
+  var qtd = 50, selOrdem = document.getElementById('ordem'), btnMais = document.getElementById('mais-relatos');
+  function listar(){
+    var caixa = document.getElementById('lista-relatos');
+    var ini = (D.inicios||{})[abaAtual]||0, min = parseFloat(selMin.value)||1;
+    var rs = ((D.estado&&D.estado.lsr&&D.estado.lsr.relatos)||[]).filter(function(r){return r[0]>=ini&&r[3]>=min;});
+    if(!rs.length){caixa.innerHTML='<p class="vazio">Nenhum granizo relatado neste período</p>';btnMais.hidden=true;return;}
+    rs.sort(selOrdem.value==='maior'?function(a,b){return b[3]-a[3]||b[0]-a[0];}:function(a,b){return b[0]-a[0]||b[3]-a[3];});
+    var ver = rs.slice(0,qtd), h = '<div class="rolagem"><table><thead><tr><th>Data (Texas)</th><th>Local</th><th>Condado</th><th>Estado</th><th>Tamanho</th></tr></thead><tbody>';
+    ver.forEach(function(r,i){
+      h += '<tr data-i="'+i+'"><td>'+data(r[0])+'</td><td><b>'+txt(r[4]||'—')+'</b></td><td>'+txt(r[5])+'</td><td>'+txt(r[6])+'</td><td class="n"><span class="bola" style="background:'+cor(r[3])+'"></span>'+pol(r[3])+'</td></tr>';
+    });
+    caixa.innerHTML = h+'</tbody></table></div><p class="conta">Mostrando '+ver.length+' de '+rs.length+' lugares. Toque em uma linha para ver no mapa.</p>';
+    btnMais.hidden = rs.length<=qtd;
+    caixa.querySelectorAll('tbody tr').forEach(function(tr){tr.addEventListener('click',function(){
+      var r = ver[+tr.dataset.i]; if(!mapa) return;
+      mapa.setView([r[1],r[2]],9); document.getElementById('mapa').scrollIntoView({behavior:'smooth',block:'center'});
+    });});
+  }
+  selOrdem.addEventListener('change',function(){qtd=50;listar();});
+  btnMais.addEventListener('click',function(){qtd+=50;listar();});
+  // ---- areas de previsao no mapa (hoje ou um dos proximos dias)
+  var selPrev = document.getElementById('prev-mapa'), camadaPrev = null;
+  (D.diasPrev||[]).forEach(function(d){var o=document.createElement('option');o.value=d.k;o.textContent=d.nome;o.dataset.tipo=d.tipo;selPrev.appendChild(o);});
+  function desenharPrev(){
+    if(!mapa) return;
+    if(camadaPrev) camadaPrev.remove();
+    var k = selPrev.value, est = D.estado||{};
+    var gj = k==='d1' ? (est.spc&&est.spc.geojson) : (est.prev&&est.prev[k]&&est.prev[k].geojson);
+    var oque = (selPrev.selectedOptions[0].dataset.tipo||'granizo')==='granizo' ? 'granizo' : 'tempo severo';
+    var leg = document.getElementById('legenda-prev'), vistos = {}, h = '';
+    if(!gj){leg.innerHTML='<span>Previsão indisponível para este dia</span>';return;}
+    var fs = gj.features.filter(function(f){return f.geometry&&(f.geometry.type==='Polygon'||f.geometry.type==='MultiPolygon')&&!isNaN(parseFloat((f.properties||{}).LABEL));});
+    camadaPrev = L.geoJSON({type:'FeatureCollection',features:fs},{style:function(f){var p=f.properties||{};return {color:p.stroke||'#b35c00',fillColor:p.fill||'#ffeb7f',fillOpacity:.35,weight:2.5};},
+      onEachFeature:function(f,l){l.bindPopup('Chance de '+oque+': <b>'+Math.round(parseFloat(f.properties.LABEL)*100)+'%</b>');}}).addTo(mapa);
+    camadaPrev.bringToBack();
+    fs.map(function(f){return f.properties;}).sort(function(a,b){return parseFloat(a.LABEL)-parseFloat(b.LABEL);}).forEach(function(p){
+      var v = Math.round(parseFloat(p.LABEL)*100); if(vistos[v]) return; vistos[v]=1;
+      h += '<span><i class="quadro" style="border-color:'+txt(p.stroke||'#b35c00')+';background:'+txt(p.fill||'#ffeb7f')+'"></i>chance de '+oque+' '+v+'%</span> ';
+    });
+    leg.innerHTML = h || '<span>Sem área de risco marcada para este dia</span>';
+  }
+  selPrev.addEventListener('change',desenharPrev);
   chkTam.addEventListener('change',guardar); selMin.addEventListener('change',guardar);
   function aba(nome){
     abaAtual = nome;
     document.querySelectorAll('.abas button').forEach(function(b){b.setAttribute('aria-selected', b.dataset.aba===nome);});
     document.querySelectorAll('.painel').forEach(function(p){p.hidden = p.dataset.aba!==nome;});
     document.querySelectorAll('.painel h3.titulo').forEach(function(h){h.hidden = true;});
-    desenhar();
+    desenhar(); qtd = 50; listar();
   }
   try{
     mapa = L.map('mapa',{preferCanvas:true,scrollWheelZoom:false}).setView([38,-96],4);
     L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:12,attribution:'&copy; OpenStreetMap'}).addTo(mapa);
     mapa.on('moveend',function(){if(chkTam.checked) desenhar();});
-    var spc = D.estado&&D.estado.spc&&D.estado.spc.geojson;
-    if(spc) L.geoJSON(spc,{style:function(f){var p=f.properties||{};return {color:p.stroke||'#b35c00',fillColor:p.fill||'#ffeb7f',fillOpacity:.35,weight:2.5};},
-      onEachFeature:function(f,l){var v=parseFloat((f.properties||{}).LABEL);l.bindPopup(isNaN(v)?txt((f.properties||{}).LABEL2||'Área de previsão'):'Chance de granizo hoje: <b>'+Math.round(v*100)+'%</b>');}}).addTo(mapa);
+    desenharPrev();
   }catch(err){
     document.getElementById('mapa').innerHTML='<p style="padding:20px;font-weight:700">Mapa indisponível agora. Os rankings abaixo continuam valendo.</p>';
     mapa = null;
@@ -859,7 +1095,7 @@ __ESTADOS__
 """
 
 
-def gerar_html(agora, rankings, estados, locais, spc, avisos):
+def gerar_html(agora, rankings, estados, locais, spc, avisos, previsoes=None, historico=None):
     r24 = rankings["24h"]
     n24 = sum(l["relatos"] for l in r24) if r24 else 0
     maior24 = max([l["maior"] for l in r24] or [0])
@@ -895,6 +1131,7 @@ def gerar_html(agora, rankings, estados, locais, spc, avisos):
         "__AVISOS__": "".join('<p class="aviso">⚠ %s</p>' % e(a) for a in avisos),
         "__RESUMO__": resumo, "__BOTOES__": botoes, "__PAINEIS__": paineis,
         "__LEGENDA_SPC__": legenda, "__ESTADOS__": html_estados(estados),
+        "__PREVISOES__": html_previsoes(previsoes), "__HISTORICO__": html_historico(historico),
         "__CLIMA__": html_clima(locais, spc), "__RODAPE__": e(RODAPE),
         "__VERSAO__": agora.strftime("%Y%m%d%H%M"),
     }
@@ -992,6 +1229,13 @@ def gerar():
             avisos.append("A previsão de granizo mostrada já venceu; a fonte ainda "
                           "não publicou a de hoje.")
 
+    previsoes, aviso = obter_previsoes_futuras(estado, agora)
+    if aviso:
+        avisos.append(aviso)
+    historico, aviso = obter_historico(estado, agora)
+    if aviso:
+        avisos.append(aviso)
+
     ini = periodos(agora)
     rankings = {k: ranking(relatos, ini[k], agora) for k, _ in ABAS}
     estados = ranking_estados(relatos, ini["ano"], agora)
@@ -1006,11 +1250,13 @@ def gerar():
     os.makedirs(PASTA_DOCS, exist_ok=True)
     dados = {"gerado": iso(agora), "offsetTexas": offset_texas(agora),
              "inicios": {k: int(v.timestamp()) for k, v in ini.items()},
+             "diasPrev": [{"k": p["chave"], "nome": nome_do_dia(p), "tipo": p["tipo"]}
+                          for p in previsoes if p["geojson"] is not None],
              "estado": estado}
     with open(ARQ_DADOS, "w", encoding="utf-8", newline="\n") as f:
         f.write(PREFIXO_JS + json.dumps(dados, ensure_ascii=False, separators=(",", ":")) + ";")
     with open(ARQ_HTML, "w", encoding="utf-8", newline="\n") as f:
-        f.write(gerar_html(agora, rankings, estados, locais, spc, avisos))
+        f.write(gerar_html(agora, rankings, estados, locais, spc, avisos, previsoes, historico))
     os.makedirs(os.path.dirname(ARQ_NOTIF), exist_ok=True)
     with open(ARQ_NOTIF, "w", encoding="utf-8") as f:
         json.dump(montar_notificacao(rankings, spc, avisos, url_pagina()), f, ensure_ascii=False)
