@@ -785,8 +785,17 @@ def html_previsoes(previsoes):
     if not previsoes:
         return '<p class="vazio">Previsão dos próximos dias indisponível agora</p>'
     cartoes = []
+    sem = [p for p in previsoes if p["geojson"] is None]
     for item in previsoes:
         gj = item["geojson"]
+        if gj is None and len(sem) > 1:
+            if item is sem[0]:
+                cartoes.append(
+                    '<article class="cartao"><h3>Daqui a %d a %d dias</h3><p class="sub">Chance de '
+                    'tempo severo (granizo, vento ou tornado)</p><p class="cond">%s</p></article>'
+                    % (int(sem[0]["chave"][1:]) - 1, int(sem[-1]["chave"][1:]) - 1,
+                       e(item["obs"] or "Previsão indisponível agora.")))
+            continue
         tipo = ("Chance de granizo" if item["tipo"] == "granizo"
                 else "Chance de tempo severo (granizo, vento ou tornado)")
         pmax = prob_maxima(gj) or 0
