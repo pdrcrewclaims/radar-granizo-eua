@@ -671,6 +671,10 @@ MODELO = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <title>Radar de Granizo EUA</title>
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#0b1f3a">
+<link rel="icon" href="icone-192.png">
+<link rel="apple-touch-icon" href="icone-192.png">
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <style>
 *{box-sizing:border-box}
@@ -690,6 +694,14 @@ h2{font-size:1.25rem;margin:26px 0 10px;border-bottom:3px solid #0b1f3a;padding-
 .abas{display:flex;gap:6px;margin:16px 0 10px;position:sticky;top:0;background:#fff;padding:6px 0;z-index:1000}
 .abas button{flex:1;font:inherit;font-weight:700;padding:12px 4px;border:2px solid #0b1f3a;background:#fff;color:#0b1f3a;border-radius:10px;cursor:pointer}
 .abas button[aria-selected=true]{background:#0b1f3a;color:#fff}
+.opcoes{display:flex;flex-wrap:wrap;gap:8px 18px;align-items:center;margin:0 0 10px;font-weight:700}
+.opcoes label{display:inline-flex;align-items:center;gap:8px;min-height:44px}
+.opcoes input[type=checkbox]{width:24px;height:24px;accent-color:#0b1f3a}
+.opcoes select{font:inherit;font-weight:700;padding:8px 10px;border:2px solid #0b1f3a;border-radius:10px;background:#fff;color:#0b1f3a}
+#nota-tamanho{margin:0 0 8px;font-size:.92rem;font-weight:600}
+.rotulo{width:0!important;height:0!important}
+.rotulo span{position:absolute;transform:translate(-50%,-50%);border:2px solid #000;border-radius:11px;padding:0 5px;font:800 13px/18px system-ui,Arial,sans-serif;white-space:nowrap;color:#000}
+.rotulo.escuro span{color:#fff}
 #mapa{height:58vh;min-height:320px;max-height:560px;border:2px solid #0b1f3a;border-radius:10px;background:#e8eef5}
 .legenda{display:flex;flex-wrap:wrap;gap:4px 14px;margin:8px 0 0;font-size:.92rem;font-weight:600}
 .legenda span{display:inline-flex;align-items:center;gap:5px}
@@ -733,6 +745,12 @@ __AVISOS__
 
 <div class="abas" role="tablist">__BOTOES__</div>
 
+<div class="opcoes">
+<label><input type="checkbox" id="ver-tamanho"> Mostrar tamanho das pedras no mapa</label>
+<label>Tamanho mínimo no mapa
+<select id="minimo"><option value="1">1"</option><option value="1.5">1,5"</option><option value="2">2"</option><option value="3">3"</option></select></label>
+</div>
+<p id="nota-tamanho" hidden></p>
 <div id="mapa"></div>
 <div class="legenda">
 <span><i class="bola" style="background:#f5c400"></i>1" a 1,49"</span>
@@ -774,14 +792,36 @@ __ESTADOS__
     if(camada) camada.remove();
     camada = L.layerGroup().addTo(mapa);
     var ini = (D.inicios||{})[abaAtual]||0;
-    var rs = ((D.estado&&D.estado.lsr&&D.estado.lsr.relatos)||[]).filter(function(r){return r[0]>=ini;});
+    var min = parseFloat(selMin.value)||1, comTamanho = chkTam.checked, LIMITE = 250;
+    var rs = ((D.estado&&D.estado.lsr&&D.estado.lsr.relatos)||[]).filter(function(r){return r[0]>=ini&&r[3]>=min;});
     rs.sort(function(a,b){return a[3]-b[3];});
+    var rotulados = {};
+    if(comTamanho){
+      var area = mapa.getBounds(), visiveis = rs.filter(function(r){return area.contains([r[1],r[2]]);});
+      visiveis.slice(-LIMITE).forEach(function(r){rotulados[r[0]+'|'+r[1]+'|'+r[2]]=1;});
+      nota.hidden = false;
+      nota.textContent = !visiveis.length ? 'Nenhuma pedra deste tamanho nesta área do mapa.' :
+        visiveis.length>LIMITE ? 'Mostrando o tamanho das '+LIMITE+' maiores pedras desta área. Aproxime o mapa para ver as outras.' :
+        'Tamanho em polegadas de cada pedra relatada nesta área.';
+    } else nota.hidden = true;
     rs.forEach(function(r){
-      L.circleMarker([r[1],r[2]],{radius:r[3]>=3?9:r[3]>=2?8:r[3]>=1.5?7:6,color:'#000',weight:1.5,fillColor:cor(r[3]),fillOpacity:.95})
-       .bindPopup('<b>'+pol(r[3])+'</b> · '+txt(r[4])+'<br>'+txt(r[5])+', '+txt(r[6])+'<br>'+data(r[0])+' (Texas)')
-       .addTo(camada);
+      var m;
+      if(rotulados[r[0]+'|'+r[1]+'|'+r[2]]){
+        m = L.marker([r[1],r[2]],{icon:L.divIcon({className:'rotulo'+(r[3]>=2?' escuro':''),iconSize:null,
+          html:'<span style="background:'+cor(r[3])+'">'+pol(r[3])+'</span>'}),zIndexOffset:Math.round(r[3]*100)});
+      } else {
+        m = L.circleMarker([r[1],r[2]],{radius:r[3]>=3?9:r[3]>=2?8:r[3]>=1.5?7:6,color:'#000',weight:1.5,fillColor:cor(r[3]),fillOpacity:.95});
+      }
+      m.bindPopup('<b>'+pol(r[3])+'</b> · '+txt(r[4])+'<br>'+txt(r[5])+', '+txt(r[6])+'<br>'+data(r[0])+' (Texas)').addTo(camada);
     });
   }
+  var chkTam = document.getElementById('ver-tamanho'), selMin = document.getElementById('minimo'), nota = document.getElementById('nota-tamanho');
+  try{
+    chkTam.checked = localStorage.getItem('radarTamanho')==='1';
+    if(localStorage.getItem('radarMinimo')) selMin.value = localStorage.getItem('radarMinimo');
+  }catch(err){}
+  function guardar(){try{localStorage.setItem('radarTamanho',chkTam.checked?'1':'0');localStorage.setItem('radarMinimo',selMin.value);}catch(err){} desenhar();}
+  chkTam.addEventListener('change',guardar); selMin.addEventListener('change',guardar);
   function aba(nome){
     abaAtual = nome;
     document.querySelectorAll('.abas button').forEach(function(b){b.setAttribute('aria-selected', b.dataset.aba===nome);});
@@ -792,6 +832,7 @@ __ESTADOS__
   try{
     mapa = L.map('mapa',{preferCanvas:true,scrollWheelZoom:false}).setView([38,-96],4);
     L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:12,attribution:'&copy; OpenStreetMap'}).addTo(mapa);
+    mapa.on('moveend',function(){if(chkTam.checked) desenhar();});
     var spc = D.estado&&D.estado.spc&&D.estado.spc.geojson;
     if(spc) L.geoJSON(spc,{style:function(f){var p=f.properties||{};return {color:p.stroke||'#b35c00',fillColor:p.fill||'#ffeb7f',fillOpacity:.35,weight:2.5};},
       onEachFeature:function(f,l){var v=parseFloat((f.properties||{}).LABEL);l.bindPopup(isNaN(v)?txt((f.properties||{}).LABEL2||'Área de previsão'):'Chance de granizo hoje: <b>'+Math.round(v*100)+'%</b>');}}).addTo(mapa);
