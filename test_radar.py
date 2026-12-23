@@ -52,6 +52,7 @@ class TestePeriodos(unittest.TestCase):
         p = radar.periodos(agora)
         self.assertEqual(p["24h"], datetime(2026, 12, 21, 13, 17, tzinfo=UTC))
         self.assertEqual(p["7d"], datetime(2026, 12, 15, 13, 17, tzinfo=UTC))
+        self.assertEqual(p["30d"], datetime(2026, 11, 22, 13, 17, tzinfo=UTC))
         # 1o de janeiro 00:00 no Texas = 06:00 UTC
         self.assertEqual(p["ano"], datetime(2026, 1, 1, 6, 0, tzinfo=UTC))
 
@@ -79,6 +80,7 @@ class TestePeriodos(unittest.TestCase):
         nomes = lambda k: sorted(l["condado"] for l in radar.ranking(rs, p[k], agora))
         self.assertEqual(nomes("24h"), ["A"])
         self.assertEqual(nomes("7d"), ["A", "B"])
+        self.assertEqual(nomes("30d"), ["A", "B"])
         self.assertEqual(nomes("ano"), ["A", "B", "C"])
 
 
@@ -107,10 +109,10 @@ class TesteRanking(unittest.TestCase):
 class TesteDiaSemGranizo(unittest.TestCase):
     def test_pagina_e_notificacao_nunca_ficam_em_branco(self):
         agora = datetime(2026, 12, 22, 13, 17, tzinfo=UTC)
-        vazio = {"24h": [], "7d": [], "ano": []}
+        vazio = {k: [] for k, _ in radar.ABAS}
         spc = {"type": "FeatureCollection", "features": []}
         pagina = radar.gerar_html(agora, vazio, [], [], spc, [])
-        self.assertGreaterEqual(pagina.count(radar.SEM_GRANIZO), 4)
+        self.assertGreaterEqual(pagina.count(radar.SEM_GRANIZO), 5)
         self.assertIn("22/12/2026 07:17", pagina)
         self.assertIn(radar.RODAPE, pagina)
         msg = radar.montar_notificacao(vazio, spc, [], "https://exemplo.test/")
@@ -120,7 +122,7 @@ class TesteDiaSemGranizo(unittest.TestCase):
     def test_prioridade_cinco_com_granizo_ou_chance_de_15(self):
         t = datetime(2026, 12, 22, 10, 0, tzinfo=UTC)
         r = radar.ranking([rel(t, 1.0)], t, t)
-        vazio = {"24h": [], "7d": [], "ano": []}
+        vazio = {k: [] for k, _ in radar.ABAS}
         sem = {"type": "FeatureCollection", "features": []}
         self.assertEqual(radar.montar_notificacao(dict(vazio, **{"24h": r}), sem, [], "")["priority"], 5)
         quadrado = [[[-98, 32], [-96, 32], [-96, 34], [-98, 34], [-98, 32]]]
@@ -148,7 +150,7 @@ class TesteFonteForaDoAr(unittest.TestCase):
         self.assertEqual(relatos[0]["mag"], 2.0)
         self.assertIn("21/12/2026 07:17", aviso)
         self.assertEqual(estado["lsr"]["ok_em"], radar.iso(ontem))
-        pagina = radar.gerar_html(agora, {"24h": [], "7d": [], "ano": []}, [], [], None, [aviso])
+        pagina = radar.gerar_html(agora, {k: [] for k, _ in radar.ABAS}, [], [], None, [aviso])
         self.assertIn('class="aviso"', pagina)
 
     def test_resposta_estranha_tambem_conta_como_falha(self):
@@ -186,6 +188,64 @@ class TesteFonteForaDoAr(unittest.TestCase):
         self.assertTrue(b[0]["clima"]["antigo"])
         self.assertEqual(b[0]["clima"]["temp"], 70)
         self.assertIn("Dado antigo, de 21/12/2026", radar.html_clima(b, gj))
+
+
+class TestePrevisaoFutura(unittest.TestCase):
+    AGORA = datetime(2026, 12, 22, 13, 17, tzinfo=UTC)
+
+    @staticmethod
+    def gj(valid, expire, label="0.15"):
+        return ('{"type":"FeatureCollection","features":[{"type":"Feature","properties":'
+                '{"LABEL":"%s","VALID_ISO":"%s","EXPIRE_ISO":"%s"},"geometry":{"type":"Polygon",'
+                '"coordinates":[[[-98,32],[-96,32],[-96,34],[-98,34],[-98,32]]]}}]}'
+                % (label, valid, expire))
+
+    def test_dia_atual_vencido_e_fonte_fora_do_ar(self):
+        bom = self.gj("2026-12-23T12:00:00+00:00", "2026-12-24T12:00:00+00:00")
+        velho = self.gj("2026-12-05T12:00:00+00:00", "2026-12-06T12:00:00+00:00")
+        estado = {}
+        itens, aviso = radar.obter_previsoes_futuras(
+            estado, self.AGORA, baixar=lambda url: bom if "day2" in url else velho)
+        self.assertIsNone(aviso)
+        self.assertEqual(len(itens), 7)
+        self.assertEqual(itens[0]["dia"], "2026-12-23")
+        self.assertEqual(radar.nome_do_dia(itens[0]), "Amanhã · qua 23/12")
+        self.assertIsNone(itens[1]["geojson"])  # vencida: nao mostra como se fosse atual
+        self.assertIn("não publicou", itens[1]["obs"])
+        self.assertIn("Dallas TX", radar.html_previsoes(itens))
+        # no dia seguinte a fonte cai: fica a ultima previsao boa, com aviso
+        itens, aviso = radar.obter_previsoes_futuras(estado, self.AGORA, baixar=Falha())
+        self.assertIn("7 de 7", aviso)
+        self.assertIsNotNone(itens[0]["geojson"])
+        self.assertIsNone(itens[1]["geojson"])
+
+    def test_historico_do_proximo_mes(self):
+        chamadas = []
+
+        def baixar(ini, fim):
+            chamadas.append((ini, fim))
+            if ini.year in (2025, 2023):
+                return CAB + linha(ini.strftime("%Y%m%d%H%M"), 30, -97, 2.0, "Austin", "Travis", "TX") \
+                           + linha(ini.strftime("%Y%m%d%H%M"), 31, -97, 0.5, "Waco", "McLennan", "TX")
+            return CAB
+
+        estado = {}
+        hist, aviso = radar.obter_historico(estado, self.AGORA, baixar=baixar)
+        self.assertIsNone(aviso)
+        self.assertEqual(len(chamadas), 5)
+        self.assertEqual(chamadas[0], (datetime(2025, 12, 22, 13, 17, tzinfo=UTC),
+                                       datetime(2026, 1, 21, 13, 17, tzinfo=UTC)))
+        self.assertEqual((hist["de"], hist["ate"]), ("22/12", "21/01"))
+        self.assertEqual(hist["estados"], [{"uf": "TX", "nome": "Texas", "relatos": 2,
+                                            "anos": 2, "maior": 2.0}])
+        self.assertEqual(hist["condados"][0]["condado"], "Travis")
+        self.assertIn("2 de 5", radar.html_historico(hist))
+        # dentro da mesma semana nao baixa de novo; depois, se a fonte cair, mantem o ultimo
+        radar.obter_historico(estado, self.AGORA + timedelta(days=1), baixar=Falha())
+        hist2, aviso = radar.obter_historico(estado, self.AGORA + timedelta(days=8), baixar=Falha())
+        self.assertEqual(hist2["estados"][0]["relatos"], 2)
+        self.assertIn("22/12/2026", aviso)
+        self.assertIn("Histórico indisponível", radar.html_historico(None))
 
 
 class TesteTraducao(unittest.TestCase):
